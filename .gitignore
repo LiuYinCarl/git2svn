@@ -1,0 +1,3 @@
+# build artifacts
+/git2svn
+*.dump
