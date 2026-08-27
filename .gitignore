@@ -1,3 +1,11 @@
 # build artifacts
 /git2svn
-*.dump
+
+# test coverage
+coverage.out
+coverage.html
+
+# OS / editor noise
+.DS_Store
+.vscode/
+.idea/

@@ -1,7 +1,10 @@
-// dump mode: generate the whole history as an SVN dump file in-process and
-// load it with a single `svnadmin load`.  This is the fast path: no per-commit
-// svn client subprocesses, real git commit dates, and it is the standard
-// migration mechanism (svnadmin dump/load).
+// dump.go — the fast conversion path: generate the whole history as an SVN
+// dump file in-process and load it with a single `svnadmin load`.
+//
+// Why this is the fast path: the git side runs entirely in-process (parallel
+// workers compute every commit's change set), there are no per-commit svn
+// client subprocesses, and `svnadmin load` is the standard migration tool.
+// Bonus: svn:date is taken from the real git commit date.
 //
 // Usage:  git2svn dump <git-repo> <svn-repo-dir> <branch> [map-file]
 package main
@@ -11,6 +14,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,11 +25,10 @@ import (
 	"time"
 
 	git "github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
 )
 
-// dumpMode produces an SVN dump for the whole first-parent history and loads
-// it into a fresh repository.
+// dumpMode orchestrates the dump path: generate the dump, then load it into a
+// fresh repository with svnadmin.
 func dumpMode(gitRepo, svnRepoDir, branch, mapFile string) {
 	repo, chain, err := openChain(gitRepo, branch)
 	if err != nil {
@@ -51,8 +54,47 @@ func dumpMode(gitRepo, svnRepoDir, branch, mapFile string) {
 			os.Remove(dumpFile.Name())
 		}
 	}()
-	w := newDumpWriter(dumpFile)
 
+	var mapW io.Writer
+	if mapFile != "" {
+		fh, err := os.Create(mapFile)
+		if err != nil {
+			fail("map file: %v", err)
+		}
+		defer fh.Close()
+		mapW = fh
+	}
+
+	genStart := time.Now()
+	revs, err := generateDump(repo, chain, newDumpWriter(dumpFile), mapW)
+	if err != nil {
+		fail("%v", err)
+	}
+	fmt.Printf("== dump generated (%d revisions) in %s\n", revs, time.Since(genStart).Round(time.Millisecond))
+	dumpFile.Close()
+
+	// load the dump into a fresh repository (svnadmin is the ground truth)
+	if out, err := exec.Command("svnadmin", "create", svnRepoDir).CombinedOutput(); err != nil {
+		fail("svnadmin create: %v\n%s", err, out)
+	}
+	in, err := os.Open(dumpFile.Name())
+	if err != nil {
+		fail("reopen dump: %v", err)
+	}
+	defer in.Close()
+	cmd := exec.Command("svnadmin", "load", svnRepoDir)
+	cmd.Stdin = in
+	if out, err := cmd.CombinedOutput(); err != nil {
+		fail("svnadmin load: %v\n%s", err, out)
+	}
+	fmt.Printf("== loaded %d revisions into %s\n", revs, svnRepoDir)
+}
+
+// generateDump writes the whole first-parent history as an SVN dump:
+// revision 1 creates trunk/branches/tags, revisions 2..N+1 mirror the git
+// commits in order.  If mapW is non-nil, "<rev>\t<sha>" lines are appended
+// as the map file.  It returns the number of revisions written.
+func generateDump(repo *git.Repository, chain []*commitInfo, w *dumpWriter, mapW io.Writer) (int, error) {
 	// revision 1: standard layout
 	if err := w.revision(1, "kenshin", nowISO(), "create standard svn layout",
 		func() error {
@@ -63,22 +105,18 @@ func dumpMode(gitRepo, svnRepoDir, branch, mapFile string) {
 			}
 			return nil
 		}); err != nil {
-		fail("dump layout: %v", err)
+		return 0, fmt.Errorf("dump layout: %w", err)
 	}
 
-	// track repository state (files + dirs) as we go
+	// track the repository state (files + dirs) as revisions are emitted;
+	// git does not track directories, but SVN does, so empty dirs must be
+	// added and deleted explicitly
 	files := map[string]bool{}
-	dirs := map[string]bool{} // dirs currently present in the repository
+	dirs := map[string]bool{}
 
-	mapFH, err := os.OpenFile(mapFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		fail("map file: %v", err)
-	}
-	defer mapFH.Close()
-
-	rev := 1
-
-	// ---- phase 1 (parallel): compute the change set for every commit ----
+	// ---- phase 1 (parallel): compute every commit's change set ----
+	// Each commit is independent of the others, so this is the embarrassingly
+	// parallel part.  The results channel is bounded so memory stays flat.
 	type prep struct {
 		idx     int
 		changes []change
@@ -107,10 +145,10 @@ func dumpMode(gitRepo, svnRepoDir, branch, mapFile string) {
 		close(results)
 	}()
 
-	// ---- phase 2 (sequential): emit revisions, keeping order ----
+	// ---- phase 2 (sequential): emit revisions, preserving order ----
+	rev := 1
 	next := 0
 	pending := map[int]prep{}
-	genStart := time.Now()
 	for r := range results {
 		pending[r.idx] = r
 		for {
@@ -120,58 +158,36 @@ func dumpMode(gitRepo, svnRepoDir, branch, mapFile string) {
 			}
 			delete(pending, next)
 			next++
-			info := chain[p.idx]
-			if p.err != nil {
-				fail("commit %s: diff: %v", info.sha[:min(8, len(info.sha))], p.err)
-			}
-			i := p.idx
-			short := info.sha[:min(8, len(info.sha))]
-			subject := strings.TrimSpace(strings.SplitN(info.commit.Message, "\n", 2)[0])
-			fmt.Printf("[%d/%d] %s %s\n", i+1, total, short, subject)
-			changes := p.changes
 
-			// compute the new file set and dir set
+			info := chain[p.idx]
+			short := info.sha[:min(8, len(info.sha))]
+			if p.err != nil {
+				return rev, fmt.Errorf("commit %s: diff: %w", short, p.err)
+			}
+			subject := strings.TrimSpace(strings.SplitN(info.commit.Message, "\n", 2)[0])
+			fmt.Printf("[%d/%d] %s %s\n", p.idx+1, len(chain), short, subject)
+
+			// apply the changes to the tracked file set
 			newFiles := map[string]bool{}
 			for f := range files {
 				newFiles[f] = true
 			}
-			for _, c := range changes {
+			for _, c := range p.changes {
 				if c.st == "A" {
 					newFiles[c.path] = true
 				} else if c.st == "D" {
 					delete(newFiles, c.path)
 				}
 			}
+			// derive the dir sets: a dir exists iff some file lives under it
 			newDirs := map[string]bool{}
 			for f := range newFiles {
 				for d := filepath.Dir(f); d != "." && d != "/"; d = filepath.Dir(d) {
 					newDirs[d] = true
 				}
 			}
-
-			// dirs to delete: currently in repo, empty in the new tree,
-			// and not nested under another deleted dir
-			toDelete := map[string]bool{}
-			for d := range dirs {
-				if !newDirs[d] {
-					toDelete[d] = true
-				}
-			}
-			for d := range toDelete {
-				for p2 := filepath.Dir(d); p2 != "." && p2 != "/"; p2 = filepath.Dir(p2) {
-					if toDelete[p2] {
-						delete(toDelete, d)
-						break
-					}
-				}
-			}
-			// dirs to add: in the new tree, not yet in the repo
-			toAdd := map[string]bool{}
-			for d := range newDirs {
-				if !dirs[d] {
-					toAdd[d] = true
-				}
-			}
+			toDelete := diffDirs(dirs, newDirs)
+			toAdd := diffDirs(newDirs, dirs)
 
 			rev++
 			author := info.commit.Author.Name
@@ -181,154 +197,139 @@ func dumpMode(gitRepo, svnRepoDir, branch, mapFile string) {
 			date := info.commit.Author.When.UTC().Format("2006-01-02T15:04:05.000000Z")
 			msg := normalizeLF(strings.TrimRight(info.commit.Message, "\n"))
 
-			hasNodes := len(changes) > 0 || len(toDelete) > 0 || len(toAdd) > 0
-			err = w.revision(rev, author, date, msg, func() error {
-				if !hasNodes {
-					return nil
-				}
-				// phase 1: file deletes
-				var dels []string
-				for _, c := range changes {
-					if c.st == "D" {
-						dels = append(dels, "trunk/"+c.path)
-					}
-				}
-				sort.Strings(dels)
-				for _, p := range dels {
-					if err := w.nodeDelete(p); err != nil {
-						return err
-					}
-				}
-				// phase 2: dir deletes, deepest first
-				var delDirs []string
-				for d := range toDelete {
-					delDirs = append(delDirs, "trunk/"+d)
-				}
-				sort.Slice(delDirs, func(i, j int) bool { return depth(delDirs[i]) > depth(delDirs[j]) })
-				for _, p := range delDirs {
-					if err := w.nodeDelete(p); err != nil {
-						return err
-					}
-				}
-				// phase 3: dir adds, shallowest first
-				var addDirs []string
-				for d := range toAdd {
-					addDirs = append(addDirs, "trunk/"+d)
-				}
-				sort.Slice(addDirs, func(i, j int) bool { return depth(addDirs[i]) < depth(addDirs[j]) })
-				for _, p := range addDirs {
-					if err := w.nodeDirAdd(p); err != nil {
-						return err
-					}
-				}
-				// phase 4: file adds and changes
-				var ups []change
-				for _, c := range changes {
-					if c.st != "D" {
-						ups = append(ups, c)
-					}
-				}
-				sort.Slice(ups, func(i, j int) bool { return ups[i].path < ups[j].path })
-				for _, c := range ups {
-					execProp := c.newMode == "100755"
-					hadExec := c.st == "M" && c.oldMode == "100755"
-					propChange := execProp != hadExec // add: execProp=true vs hadExec=false -> emit props
-					if err := w.nodeFile("trunk/"+c.path, c.st == "A", execProp, propChange, c.content); err != nil {
-						return err
-					}
-				}
-				return nil
-			})
-			if err != nil {
-				fail("dump commit %s: %v", short, err)
+			if err := w.revision(rev, author, date, msg, func() error {
+				return emitRevisionNodes(w, p.changes, toDelete, toAdd)
+			}); err != nil {
+				return rev, fmt.Errorf("dump commit %s: %w", short, err)
 			}
-			fmt.Fprintf(mapFH, "%d\t%s\n", rev, info.sha)
+			if mapW != nil {
+				fmt.Fprintf(mapW, "%d\t%s\n", rev, info.sha)
+			}
 			files, dirs = newFiles, newDirs
 		}
 	}
-	fmt.Printf("== dump generated (%d revisions) in %s\n", rev, time.Since(genStart).Round(time.Millisecond))
-
-	dumpFile.Close()
-
-	// load into a fresh repository
-	if out, err := exec.Command("svnadmin", "create", svnRepoDir).CombinedOutput(); err != nil {
-		fail("svnadmin create: %v\n%s", err, out)
-	}
-	in, err := os.Open(dumpFile.Name())
-	if err != nil {
-		fail("reopen dump: %v", err)
-	}
-	defer in.Close()
-	cmd := exec.Command("svnadmin", "load", svnRepoDir)
-	cmd.Stdin = in
-	if out, err := cmd.CombinedOutput(); err != nil {
-		fail("svnadmin load: %v\n%s", err, out)
-	}
-	fmt.Printf("== loaded %d revisions into %s\n", rev, svnRepoDir)
+	return rev, nil
 }
 
+// diffDirs returns the dirs present in a but missing from b.
+func diffDirs(a, b map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	for d := range a {
+		if !b[d] {
+			out[d] = true
+		}
+	}
+	return out
+}
+
+// emitRevisionNodes writes one revision's nodes in an order the loader
+// accepts: deletes first (files, then emptied dirs deepest-first), then new
+// dirs (shallowest first), then file adds/changes.
+func emitRevisionNodes(w *dumpWriter, changes []change, toDelete, toAdd map[string]bool) error {
+	// phase 1: file deletes
+	var dels []string
+	for _, c := range changes {
+		if c.st == "D" {
+			dels = append(dels, "trunk/"+c.path)
+		}
+	}
+	sort.Strings(dels)
+	for _, p := range dels {
+		if err := w.nodeDelete(p); err != nil {
+			return err
+		}
+	}
+	// phase 2: dir deletes, deepest first (a single delete removes the subtree)
+	var delDirs []string
+	for d := range toDelete {
+		delDirs = append(delDirs, "trunk/"+d)
+	}
+	sort.Slice(delDirs, func(i, j int) bool { return depth(delDirs[i]) > depth(delDirs[j]) })
+	for _, p := range delDirs {
+		if err := w.nodeDelete(p); err != nil {
+			return err
+		}
+	}
+	// phase 3: dir adds, shallowest first (parents before children)
+	var addDirs []string
+	for d := range toAdd {
+		addDirs = append(addDirs, "trunk/"+d)
+	}
+	sort.Slice(addDirs, func(i, j int) bool { return depth(addDirs[i]) < depth(addDirs[j]) })
+	for _, p := range addDirs {
+		if err := w.nodeDirAdd(p); err != nil {
+			return err
+		}
+	}
+	// phase 4: file adds and changes
+	var ups []change
+	for _, c := range changes {
+		if c.st != "D" {
+			ups = append(ups, c)
+		}
+	}
+	sort.Slice(ups, func(i, j int) bool { return ups[i].path < ups[j].path })
+	for _, c := range ups {
+		execProp := c.newMode == "100755"
+		hadExec := c.st == "M" && c.oldMode == "100755"
+		// emit a property block only when the executable bit changed:
+		// adding svn:executable, or an empty block to remove it
+		var props []kv
+		switch {
+		case execProp && !hadExec:
+			props = []kv{{"svn:executable", "*"}}
+		case !execProp && hadExec:
+			props = []kv{}
+		}
+		if err := w.nodeFile("trunk/"+c.path, c.st == "A", props, c.content); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// normalizeLF converts line endings to LF: svn properties (including svn:log)
+// only allow LF.
 func normalizeLF(s string) string {
-	// svn:log (and all svn properties) must use LF line endings
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	return strings.ReplaceAll(s, "\r", "\n")
 }
 
+// nowISO returns a fixed timestamp for the synthetic layout revision.  It is
+// deterministic so a re-run produces a byte-identical dump.
 func nowISO() string {
-	// deterministic-ish marker time for the synthetic layout revision
 	return "2026-01-01T00:00:00.000000Z"
 }
 
+// depth counts the path separators, used to order dir adds/deletes.
 func depth(p string) int {
 	return strings.Count(p, "/")
 }
 
-func openChain(gitRepo, branch string) (*git.Repository, []*commitInfo, error) {
-	repo, err := git.PlainOpen(gitRepo)
-	if err != nil {
-		return nil, nil, fmt.Errorf("cannot open git repo %s: %w", gitRepo, err)
-	}
-	ref, err := repo.Reference(plumbing.NewBranchReferenceName(branch), true)
-	if err != nil {
-		return nil, nil, fmt.Errorf("cannot resolve branch %q: %w", branch, err)
-	}
-	var chain []*commitInfo
-	h := ref.Hash()
-	for {
-		c, err := repo.CommitObject(h)
-		if err != nil {
-			return nil, nil, fmt.Errorf("cannot read commit %s: %w", h, err)
-		}
-		info := &commitInfo{sha: h.String(), commit: c}
-		if c.NumParents() > 0 {
-			info.prev = c.ParentHashes[0].String()
-		}
-		chain = append(chain, info)
-		if c.NumParents() == 0 {
-			break
-		}
-		h = c.ParentHashes[0]
-	}
-	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
-		chain[i], chain[j] = chain[j], chain[i]
-	}
-	return repo, chain, nil
-}
-
 // ---- dump writer ----
+//
+// The dump format is the one produced by `svnadmin dump` (FSFS format v2).
+// Two layout rules matter for byte-exactness:
+//   - a revision record: header + blank + revprops body + ONE newline
+//   - a node record:     header + blank + body + TWO newlines
+//   - Content-length is the exact body length (revision: == prop length;
+//     node: props + text)
 
 type dumpWriter struct {
-	f   *os.File
+	w   io.Writer
 	buf []byte
 }
 
-func newDumpWriter(f *os.File) *dumpWriter {
-	w := &dumpWriter{f: f}
-	w.buf = append(w.buf, "SVN-fs-dump-format-version: 2\n\n"...)
-	return w
+func newDumpWriter(w io.Writer) *dumpWriter {
+	d := &dumpWriter{w: w}
+	d.buf = append(d.buf, "SVN-fs-dump-format-version: 2\n\n"...)
+	return d
 }
 
 type kv struct{ k, v string }
 
+// propsBody renders svn property pairs ("K <len>\n<name>\nV <len>\n<value>\n")
+// terminated by "PROPS-END\n".
 func propsBody(props []kv) []byte {
 	var b []byte
 	for _, p := range props {
@@ -340,12 +341,12 @@ func propsBody(props []kv) []byte {
 
 func (w *dumpWriter) flush() {
 	if len(w.buf) > 0 {
-		w.f.Write(w.buf)
+		w.w.Write(w.buf)
 		w.buf = w.buf[:0]
 	}
 }
 
-// revision writes a revision record (revprops + node body).
+// revision writes a revision record: revprops (author/date/log) + nodes.
 func (w *dumpWriter) revision(rev int, author, date, logMsg string, nodes func() error) error {
 	props := propsBody([]kv{
 		{"svn:author", author},
@@ -392,19 +393,16 @@ func (w *dumpWriter) nodeDelete(path string) error {
 	return nil
 }
 
-// nodeFile emits a file add/change node. propChange controls whether the
-// property block is present (always true for adds, true for changes when the
-// executable bit flips); text may be nil for a prop-only change.
-func (w *dumpWriter) nodeFile(path string, add, execProp, propChange bool, text []byte) error {
+// nodeFile emits a file add/change node.  props may be nil (no property
+// block); text may be nil for a prop-only change.
+func (w *dumpWriter) nodeFile(path string, add bool, props []kv, text []byte) error {
 	action := "change"
 	if add {
 		action = "add"
 	}
-	props := propsBody(nil)
-	if execProp && propChange {
-		props = propsBody([]kv{{"svn:executable", "*"}})
-	}
+	propBytes := propsBody(props)
 	hasText := text != nil
+
 	var extra []string
 	if hasText {
 		sum := md5.Sum(text)
@@ -413,22 +411,22 @@ func (w *dumpWriter) nodeFile(path string, add, execProp, propChange bool, text 
 			fmt.Sprintf("Text-content-md5: %s", hex.EncodeToString(sum[:])),
 			fmt.Sprintf("Text-content-sha1: %s", hex.EncodeToString(sum1[:])))
 	}
-	if propChange {
-		extra = append(extra, fmt.Sprintf("Prop-content-length: %d", len(props)))
+	if props != nil {
+		extra = append(extra, fmt.Sprintf("Prop-content-length: %d", len(propBytes)))
 	}
 	if hasText {
 		extra = append(extra, fmt.Sprintf("Text-content-length: %d", len(text)))
 	}
 	bodyLen := 0
-	if propChange {
-		bodyLen += len(props)
+	if props != nil {
+		bodyLen += len(propBytes)
 	}
 	if hasText {
 		bodyLen += len(text)
 	}
 	w.nodeHeader(path, "file", action, extra, bodyLen)
-	if propChange {
-		w.buf = append(w.buf, props...)
+	if props != nil {
+		w.buf = append(w.buf, propBytes...)
 	}
 	if hasText {
 		w.buf = append(w.buf, text...)
