@@ -248,6 +248,36 @@ func keys(m map[string]change) []string {
 	return k
 }
 
+// TestOpenChainShallowClone exercises the shallow-clone boundary: the
+// oldest readable commit must become the chain root instead of failing
+// with "object not found".
+func TestOpenChainShallowClone(t *testing.T) {
+	dir, shas := buildFixture(t)
+	// --depth only applies over a transport (file://); a plain local
+	// clone would hardlink the whole object store
+	clone := filepath.Join(t.TempDir(), "clone")
+	cmd := exec.Command("git", "clone", "-q", "--depth", "3", "--single-branch", "file://"+dir, clone)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git clone: %v\n%s", err, out)
+	}
+	_, chain, err := openChain(clone, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chain) != 3 {
+		t.Fatalf("want the 3 newest first-parent commits, got %d", len(chain))
+	}
+	for i, info := range chain {
+		if info.sha != shas[len(shas)-3+i] {
+			t.Fatalf("chain[%d] = %s, want %s", i, info.sha, shas[len(shas)-3+i])
+		}
+	}
+	// the oldest commit of the truncated chain becomes the new root
+	if chain[0].prev != "" {
+		t.Fatalf("boundary commit should become the root, prev=%q", chain[0].prev)
+	}
+}
+
 // ---- small pure helpers ----
 
 func TestModeString(t *testing.T) {

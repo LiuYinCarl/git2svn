@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -51,6 +52,13 @@ func openChain(gitRepo, branch string) (*git.Repository, []*commitInfo, error) {
 	for h := ref.Hash(); ; {
 		c, err := repo.CommitObject(h)
 		if err != nil {
+			// Shallow-clone boundary: the parent object is simply absent,
+			// so the last readable commit becomes the chain's root (its
+			// whole tree is emitted as additions) instead of failing.
+			if errors.Is(err, plumbing.ErrObjectNotFound) && len(chain) > 0 {
+				chain[len(chain)-1].prev = ""
+				break
+			}
 			return nil, nil, fmt.Errorf("cannot read commit %s: %w", h, err)
 		}
 		info := &commitInfo{sha: h.String(), commit: c}
