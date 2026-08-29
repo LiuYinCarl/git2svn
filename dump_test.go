@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"crypto/md5"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -126,6 +127,74 @@ func lineValue(t *testing.T, out, key string) string {
 	return ""
 }
 
+// ---- concurrent phase 1 ----
+
+// TestGenerateDumpConcurrent hammers the parallel change-set phase against a
+// packed repository.  Reading one go-git *git.Repository from many goroutines
+// races inside packfile access (shared scanner, pack-handle cache, delta-base
+// cache) and fails with spurious "object not found" errors; generateDump
+// therefore gives every worker its own repository handle.  Run with -race.
+func TestGenerateDumpConcurrent(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	dir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q", "-b", "main")
+	git("config", "user.email", "t@t")
+	git("config", "user.name", "T")
+
+	// enough commits (and delta chains) to keep several workers busy
+	const n = 64
+	for i := 0; i < n; i++ {
+		for j := 0; j < 4; j++ {
+			p := filepath.Join(dir, fmt.Sprintf("dir%d/f%d.txt", j, i%8))
+			if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(strings.Repeat(fmt.Sprintf("i=%d j=%d\n", i, j), i+1)), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		git("add", "-A")
+		git("commit", "-q", "-m", fmt.Sprintf("c%d", i))
+	}
+	// force all objects into a packfile: the race this guards against only
+	// shows on packed storage
+	git("repack", "-a", "-d", "-q")
+	git("prune-packed", "-q")
+
+	_, chain, err := openChain(dir, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var d1 bytes.Buffer
+	revs, err := generateDump(dir, chain, newDumpWriter(&d1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := len(chain) + 1; revs != want {
+		t.Fatalf("generated %d revisions, want %d", revs, want)
+	}
+
+	// the parallel phase must stay deterministic: a second run is byte-equal
+	var d2 bytes.Buffer
+	if _, err := generateDump(dir, chain, newDumpWriter(&d2), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(d1.Bytes(), d2.Bytes()) {
+		t.Error("two generateDump runs produced different output")
+	}
+}
+
 // ---- end-to-end: generateDump -> svnadmin load -> compare with git ----
 
 func TestGenerateDumpEndToEnd(t *testing.T) {
@@ -140,7 +209,7 @@ func TestGenerateDumpEndToEnd(t *testing.T) {
 
 	// generate the dump in memory
 	var dump bytes.Buffer
-	revs, err := generateDump(repo, chain, newDumpWriter(&dump), nil)
+	revs, err := generateDump(dir, chain, newDumpWriter(&dump), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

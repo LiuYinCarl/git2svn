@@ -25,12 +25,15 @@ import (
 	"time"
 
 	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
 )
 
 // dumpMode orchestrates the dump path: generate the dump, then load it into a
 // fresh repository with svnadmin.
 func dumpMode(gitRepo, svnRepoDir, branch, mapFile string) {
-	repo, chain, err := openChain(gitRepo, branch)
+	// the chain alone is kept: workers open their own repo handles (see
+	// generateDump), the shared one would race under parallel packfile reads
+	_, chain, err := openChain(gitRepo, branch)
 	if err != nil {
 		fail("%v", err)
 	}
@@ -66,7 +69,7 @@ func dumpMode(gitRepo, svnRepoDir, branch, mapFile string) {
 	}
 
 	genStart := time.Now()
-	revs, err := generateDump(repo, chain, newDumpWriter(dumpFile), mapW)
+	revs, err := generateDump(gitRepo, chain, newDumpWriter(dumpFile), mapW)
 	if err != nil {
 		fail("%v", err)
 	}
@@ -94,7 +97,7 @@ func dumpMode(gitRepo, svnRepoDir, branch, mapFile string) {
 // revision 1 creates trunk/branches/tags, revisions 2..N+1 mirror the git
 // commits in order.  If mapW is non-nil, "<rev>\t<sha>" lines are appended
 // as the map file.  It returns the number of revisions written.
-func generateDump(repo *git.Repository, chain []*commitInfo, w *dumpWriter, mapW io.Writer) (int, error) {
+func generateDump(gitRepo string, chain []*commitInfo, w *dumpWriter, mapW io.Writer) (int, error) {
 	// revision 1: standard layout
 	if err := w.revision(1, "kenshin", nowISO(), "create standard svn layout",
 		func() error {
@@ -117,30 +120,59 @@ func generateDump(repo *git.Repository, chain []*commitInfo, w *dumpWriter, mapW
 	// ---- phase 1 (parallel): compute every commit's change set ----
 	// Each commit is independent of the others, so this is the embarrassingly
 	// parallel part.  The results channel is bounded so memory stays flat.
+	//
+	// go-git's filesystem storage is NOT safe for concurrent reads: packfile
+	// lookups through a shared *git.Repository mutate shared state (the
+	// pack-handle cache, the per-packfile scanner, the delta-base cache), and
+	// under parallel access reads corrupt each other and fail with spurious
+	// "object not found" errors.  So every worker opens its own repository
+	// handle and reuses it for all commits it processes; PlainOpen only
+	// re-reads the pack indexes, which is cheap next to the object reads.
 	type prep struct {
 		idx     int
 		changes []change
 		err     error
 	}
+	jobs := make(chan int)
 	results := make(chan prep, runtime.NumCPU()*2)
-	go func() {
-		var wg sync.WaitGroup
-		sem := make(chan struct{}, runtime.NumCPU())
-		for i, info := range chain {
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(i int, info *commitInfo) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				curTree, err := info.commit.Tree()
+	var wg sync.WaitGroup
+	for range runtime.NumCPU() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			repo, err := git.PlainOpen(gitRepo)
+			if err != nil {
+				for i := range jobs {
+					results <- prep{i, nil, fmt.Errorf("open worker repo: %w", err)}
+				}
+				return
+			}
+			for i := range jobs {
+				info := chain[i]
+				// re-resolve the commit through the worker's own handle: an
+				// object.Commit stays bound to the storer that created it,
+				// so info.commit.Tree() would read through the shared
+				// (racy) repository again
+				c, err := repo.CommitObject(plumbing.NewHash(info.sha))
 				if err != nil {
 					results <- prep{i, nil, err}
-					return
+					continue
+				}
+				curTree, err := c.Tree()
+				if err != nil {
+					results <- prep{i, nil, err}
+					continue
 				}
 				changes, _, err := changesFor(repo, info, curTree)
 				results <- prep{i, changes, err}
-			}(i, info)
+			}
+		}()
+	}
+	go func() {
+		for i := range chain {
+			jobs <- i
 		}
+		close(jobs)
 		wg.Wait()
 		close(results)
 	}()
@@ -244,7 +276,12 @@ func emitRevisionNodes(w *dumpWriter, changes []change, toDelete, toAdd map[stri
 	for d := range toDelete {
 		delDirs = append(delDirs, "trunk/"+d)
 	}
-	sort.Slice(delDirs, func(i, j int) bool { return depth(delDirs[i]) > depth(delDirs[j]) })
+	sort.Slice(delDirs, func(i, j int) bool {
+		if depth(delDirs[i]) != depth(delDirs[j]) {
+			return depth(delDirs[i]) > depth(delDirs[j])
+		}
+		return delDirs[i] < delDirs[j]
+	})
 	for _, p := range delDirs {
 		if err := w.nodeDelete(p); err != nil {
 			return err
@@ -255,7 +292,12 @@ func emitRevisionNodes(w *dumpWriter, changes []change, toDelete, toAdd map[stri
 	for d := range toAdd {
 		addDirs = append(addDirs, "trunk/"+d)
 	}
-	sort.Slice(addDirs, func(i, j int) bool { return depth(addDirs[i]) < depth(addDirs[j]) })
+	sort.Slice(addDirs, func(i, j int) bool {
+		if depth(addDirs[i]) != depth(addDirs[j]) {
+			return depth(addDirs[i]) < depth(addDirs[j])
+		}
+		return addDirs[i] < addDirs[j]
+	})
 	for _, p := range addDirs {
 		if err := w.nodeDirAdd(p); err != nil {
 			return err
