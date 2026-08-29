@@ -22,7 +22,14 @@ import (
 	"path/filepath"
 )
 
+// version is injected at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
+	if len(os.Args) >= 2 && (os.Args[1] == "--version" || os.Args[1] == "-v") {
+		fmt.Println("git2svn " + version)
+		return
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "dump" {
 		runDump(os.Args[2:])
 		return
@@ -74,12 +81,13 @@ func defaultMapFile(gitRepo string) string {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, `git2svn — convert a git branch's full history into a simulated SVN repository
+	fmt.Fprintf(os.Stderr, `git2svn %s — convert a git branch's full history into a simulated SVN repository
 
 usage:
   git2svn dump <git-repo> <svn-repo-dir> <branch> [map-file]   (fast path)
   git2svn <git-repo> <svn-repo-dir> [branch] [map-file] [wc-dir]  (working copy)
-`)
+  git2svn --version
+`, version)
 }
 
 // fail prints a fatal error and exits non-zero.

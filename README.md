@@ -14,7 +14,8 @@
 - **两种模式**：`dump`（推荐，快）与 working-copy（逐提交 `svn patch`，可续跑）
 - **真实提交日期**：dump 模式把 git 提交时间写入 svn:date
 - **严格 1:1**：merge 按净变更、重命名拆成 删除+新增、空目录显式增删、
-  子模块跳过、二进制原样写入、可执行位映射为 `svn:executable`、空提交也生成修订版
+  子模块跳过、二进制原样写入、可执行位映射为 `svn:executable`、
+  符号链接映射为 `svn:special`、空提交也生成修订版
 - **可验证**：附校验脚本，逐修订版比对 SVN 树与 git 树（文件/权限/内容）
 
 ## 目录结构
@@ -26,7 +27,8 @@
 | `dump.go` | 快速模式：进程内生成 SVN dump + 一次 `svnadmin load` |
 | `wc.go` | 工作副本模式：`svn patch` + `svn commit`（备用/较慢） |
 | `verify-git2svn.sh` | 校验脚本：逐修订版比对 SVN 树与 Git 树 |
-| `.github/workflows/ci.yml` | CI：build + vet + 覆盖率测试（含 svnadmin 集成测试） |
+| `.github/workflows/ci.yml` | CI：格式检查 + build/vet + 覆盖率测试（含 svnadmin 集成测试）+ 版本检查 + 检测式 Release |
+| `VERSION` | 当前版本号；代码变更必须递增（CI 强制），据此打 tag 并发布 |
 | `legacy/` | 早期 Bash 版（svnmucc 逐提交），仅作参考 |
 
 ## 快速使用
@@ -80,11 +82,13 @@ Apple Silicon Mac，SVN 1.14.5，Go 1.27。
 ### 校验方法与结果
 
 `verify-git2svn.sh <git-repo> <svn-url> <map-file> <scope>` 对每个
-(svn 修订版, git sha) 做三件事：
+(svn 修订版, git sha) 做四件事：
 
 1. **文件树**：`svn ls -R` 与 `git ls-tree` 的文件集合完全一致；
 2. **可执行属性**：`svn:executable` 与 git 的 100755 模式一致；
-3. **文件内容**：`svn cat` 与 `git show` 逐文件比对
+3. **符号链接**：`svn:special` 恰好设在 git 的 120000 路径上，且内容为
+   `link <目标>`；
+4. **文件内容**：`svn cat` 与 `git show` 逐文件比对
    （`head` 范围 = 最新修订版全量比对；数值范围 = 随机抽 N 个修订版，
    每个修订版随机抽 25 个文件）。
 
@@ -98,8 +102,8 @@ Apple Silicon Mac，SVN 1.14.5，Go 1.27。
 | z.lua | ✓ | 50 个修订版 ✓ |
 
 这些项目覆盖了转换器处理的主要边界：merge 提交、重命名、二进制文件、
-可执行位变更、空目录增删、目录↔文件互转、空提交（spdlog 历史中实际
-出现过上述全部情况）。另外 spdlog 的模拟仓库还做过一次真实提交测试
+可执行位变更、空目录增删、目录↔文件互转、符号链接、空提交（spdlog 历史
+中实际出现过上述全部情况）。另外 spdlog 的模拟仓库还做过一次真实提交测试
 （新增/修改/删除文件提交成功，`svnlook changed` 确认落库）。
 
 ### 复现测试
@@ -123,14 +127,33 @@ go test -cover ./...   # 覆盖率
 ```
 
 CI（GitHub Actions，`.github/workflows/ci.yml`）每次 push / PR 执行：
-`go build` → `go vet` → `go test -race`（覆盖率统计 + 产物上传）。
-集成测试需要 `svnadmin`，CI 环境自动安装 subversion；本机测试需先
-`brew install subversion`。
+`gofmt` 检查 → `go build`（含 `--version` 冒烟）→ `go vet` →
+`go test -race`（覆盖率统计 + 产物上传）。集成测试需要 `svnadmin`，CI 环境
+自动安装 subversion；本机测试需先 `brew install subversion`。
+push 到 main 还会额外执行版本号检查与按需发布（见下节）。
+
+## 版本与发布
+
+版本号只有一处：仓库根目录的 `VERSION`（语义化版本）。发布是纯检测式的，
+不使用任何 Release Bot：
+
+- **版本检查**：push 到 main 时，若本次推送改了代码（`*.go`、
+  `go.mod`/`go.sum`、`*.sh`）而 `VERSION` 没有递增，CI 直接失败；
+- **发布**：CI 读取 `VERSION`，若远端尚不存在 `v<VERSION>` 这个 tag，就
+  交叉编译 linux/darwin/windows 的 amd64+arm64 静态二进制（`CGO_ENABLED=0`，
+  版本号注入 `git2svn --version`），打包（含 README/LICENSE + sha256sums），
+  创建 tag 并发布 GitHub Release。
+
+因此每次代码变更的推送 = 一次 `VERSION` 递增 = 一个新 Release；纯文档或
+CI 改动不需要递增版本号，也不会产生新 Release。约定：修复递增 patch 位，
+新增功能递增 minor 位。
 
 ## 边界情况处理
 
 - Merge 提交：按"相对第一父提交的净变更"转换；
 - 重命名：go-git 把 rename 报成跨路径 Modify，脚本拆成 删除+新增；
+- 符号链接：映射为 `svn:special` 特殊文件（存储内容 `link <目标>`，检出即
+  真实符号链接）；文件↔符号链接互转按 删除+新增 处理；
 - 空目录：git 不跟踪、SVN 跟踪；脚本维护文件/目录集合，目录变空时生成
   删除节点、重新出现时生成新增节点；
 - 子模块（gitlink）：SVN 无法表示，跳过；
@@ -155,7 +178,7 @@ svnlook changed -r HEAD <svn-repo-dir>   # 仓库级验证（比 svn log 可靠�
 
 - dump 模式要求全新的（不存在的）SVN 仓库目录；
 - 不生成 tags/branches（可自行 `svn copy`）；作者取 git 作者名；
-- 300 revs/s 对真实仓库不可达：`svnadmin load` 是吞吐瓶颈（见上表）。
+- 20-30 revs/s 已是实测吞吐上限：`svnadmin load` 是瓶颈（见上表）。
 
 ## License
 

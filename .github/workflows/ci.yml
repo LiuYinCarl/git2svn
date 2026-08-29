@@ -19,8 +19,14 @@ jobs:
       - name: Install subversion (for the svnadmin integration test)
         run: sudo apt-get update && sudo apt-get install -y subversion
 
+      - name: Format check
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
       - name: Build
-        run: go build ./...
+        run: |
+          go build ./...
+          go build -o /tmp/git2svn-smoke .
+          /tmp/git2svn-smoke --version
 
       - name: Vet
         run: go vet ./...
@@ -36,3 +42,103 @@ jobs:
         with:
           name: coverage
           path: coverage.out
+
+  # Enforce that a push which changes code also bumps VERSION.  Detection
+  # based: it compares the pushed revision range, nothing else.
+  version-check:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce version bump on code changes
+        run: |
+          before="${{ github.event.before }}"
+          after="${{ github.sha }}"
+          if [[ "$before" =~ ^0+$ ]]; then
+            echo "first push of the branch; nothing to compare"
+            exit 0
+          fi
+          if ! git cat-file -e "$before" 2>/dev/null; then
+            echo "previous sha not reachable (history rewritten?); skipping"
+            exit 0
+          fi
+          code=$(git diff --name-only "$before" "$after" -- '*.go' 'go.mod' 'go.sum' '*.sh')
+          if [ -z "$code" ]; then
+            echo "no code changes; version bump not required"
+            exit 0
+          fi
+          old=$(git show "$before:VERSION" 2>/dev/null | tr -d '[:space:]' || echo "0")
+          new=$(tr -d '[:space:]' < VERSION)
+          if [ "$old" = "$new" ]; then
+            echo "::error::code changed but VERSION was not bumped. Changed: $code"
+            exit 1
+          fi
+          if ! printf '%s\n%s\n' "$old" "$new" | sort -VC; then
+            echo "::error::VERSION must increase, went $old -> $new"
+            exit 1
+          fi
+          echo "version bumped: $old -> $new"
+
+  # Detection-based release (no bot, no schedule): read VERSION, and only if
+  # the tag v<VERSION> does not exist yet, build the binaries for every
+  # supported platform, push the tag and publish a GitHub Release.
+  release:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Detect whether tag v<VERSION> exists
+        id: tag
+        run: |
+          version="v$(tr -d '[:space:]' < VERSION)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/$version" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "tag $version already exists; no release needed"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "tag $version is new; will release"
+          fi
+
+      - name: Build release archives
+        if: steps.tag.outputs.exists == 'false'
+        run: |
+          version="${{ steps.tag.outputs.version }}"
+          for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            os=${platform%/*}; arch=${platform#*/}
+            staging="git2svn-${version}-${os}-${arch}"
+            mkdir -p "$staging"
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -X main.version=$version" \
+              -o "$staging/git2svn" .
+            cp README.md LICENSE "$staging/"
+            tar czf "$staging.tar.gz" "$staging"
+            rm -rf "$staging"
+          done
+          sha256sum git2svn-*.tar.gz > sha256sums.txt
+
+      - name: Push tag and create GitHub release
+        if: steps.tag.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ steps.tag.outputs.version }}"
+          git config user.name "git2svn-ci"
+          git config user.email "actions@github.com"
+          git tag -a "$version" -m "git2svn $version"
+          git push origin "$version"
+          gh release create "$version" git2svn-*.tar.gz sha256sums.txt \
+            --title "$version" \
+            --notes "Built from commit ${{ github.sha }}. Static binaries (go-git is pure Go, CGO disabled); see README.md inside each archive for usage."

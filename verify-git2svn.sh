@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# verify-git2svn.sh — verify a git2svn conversion produced by git2svn.sh.
+# verify-git2svn.sh — verify a git2svn conversion produced by git2svn.
 #
 # For each (svn-revision, git-sha) pair in the map file it checks that the SVN
 # tree at that revision matches the git tree exactly:
 #   1. file names (git tracks no empty dirs; svn dirs are ignored)
 #   2. svn:executable properties vs git 100755 modes
-#   3. file contents (all files at HEAD; a bounded sample per checked revision)
+#   3. svn:special properties + "link <target>" content vs git symlinks (120000)
+#   4. file contents (all files at HEAD; a bounded sample per checked revision)
 #
 # Usage:
 #   verify-git2svn.sh <git-repo> <svn-base-url> <map-file> [scope]
@@ -13,7 +14,7 @@
 #   scope   all   = every revision in the map file (slow: full content check)
 #           head  = only the latest revision (default)
 #           N     = N randomly sampled revisions (tree+props, sampled contents)
-#           0<f 1 = fraction of revisions sampled
+#           0<f<1 = fraction of revisions sampled
 #
 # Exit status: 0 if everything matches, 1 if any mismatch is found.
 set -u
@@ -29,8 +30,17 @@ cd "$GIT_REPO" || { echo "ERROR: cannot cd $GIT_REPO"; exit 2; }
 
 [ -s "$MAP" ] || { echo "ERROR: map file empty: $MAP"; exit 2; }
 
+# --- scratch dir: unique per run so concurrent verifications cannot collide ---
+TMP=$(mktemp -d) || { echo "ERROR: cannot mktemp"; exit 2; }
+trap 'rm -rf "$TMP"' EXIT
+gtree="$TMP/gtree";  stree="$TMP/stree"
+gexec="$TMP/gexec";  sexec="$TMP/sexec"
+gspec="$TMP/gspec";  sspec="$TMP/sspec"
+symlinks="$TMP/symlinks"
+scat="$TMP/scat";    gcat="$TMP/gcat"
+
 # --- select revisions ---
-TOTAL=$(wc -l < "$MAP")
+TOTAL=$(wc -l < "$MAP" | tr -d ' ')
 case "$SCOPE" in
     all)  REVS=$(cut -f1 "$MAP") ;;
     head) REVS=$(tail -1 "$MAP" | cut -f1) ;;
@@ -43,8 +53,14 @@ case "$SCOPE" in
         else
             N=$SCOPE
         fi
-        # sample N random distinct revs from the map (no shuf on macOS -> awk)
-        REVS=$(awk -v n="$N" -v t="$TOTAL" 'BEGIN{srand()} {r=$1; a[NR]=r} END{for(i=0;i<n && i<t;i++){k=int(rand()*t)+1; if(!seen[k]++) print a[k]}}' "$MAP")
+        # sample exactly min(N, TOTAL) distinct revs: Fisher-Yates shuffle the
+        # rev list, then take the first N (no shuf on macOS -> awk)
+        REVS=$(awk -v n="$N" -v t="$TOTAL" '
+            {a[NR]=$1}
+            END{
+                for(i=t;i>1;i--){j=int(rand()*i)+1; tmp=a[i]; a[i]=a[j]; a[j]=tmp}
+                for(i=1;i<=n && i<=t;i++) print a[i]
+            }' "$MAP")
         ;;
 esac
 
@@ -53,37 +69,53 @@ checked=0
 for rev in $REVS; do
     sha=$(awk -v r="$rev" '$1==r{print $2; exit}' "$MAP")
     checked=$((checked+1))
-    tree_ok=1
 
-    git ls-tree -r --name-only "$sha" | sort > /tmp/v.gtree
-    svn ls -R "$SVN_BASE/trunk@$rev" 2>/dev/null | grep -v '/$' | sort > /tmp/v.stree
-    if ! diff -q /tmp/v.gtree /tmp/v.stree >/dev/null; then
+    # 1. file names (whole lines compared, so spaces in paths survive)
+    git ls-tree -r --name-only "$sha" | sort > "$gtree"
+    svn ls -R "$SVN_BASE/trunk@$rev" 2>/dev/null | grep -v '/$' | sort > "$stree"
+    if ! diff -q "$gtree" "$stree" >/dev/null; then
         echo "MISMATCH r$rev ($sha): file tree differs"
-        diff /tmp/v.gtree /tmp/v.stree | head -20
-        tree_ok=0
+        diff "$gtree" "$stree" | head -20
         fail=1
     fi
 
-    git ls-tree -r "$sha" | awk '$1==100755{print $4}' | sort > /tmp/v.gexec
-    svn propget -R svn:executable "$SVN_BASE/trunk@$rev" 2>/dev/null | sed "s#^$SVN_BASE/trunk/##; s/ - \*$//" | sort > /tmp/v.sexec
-    if ! diff -q /tmp/v.gexec /tmp/v.sexec >/dev/null; then
+    # 2. executable props (-F'\t' keeps paths with spaces intact)
+    git ls-tree -r "$sha" | awk -F'\t' '$1 ~ /^100755 /{print $2}' | sort > "$gexec"
+    svn propget -R svn:executable "$SVN_BASE/trunk@$rev" 2>/dev/null | sed "s#^$SVN_BASE/trunk/##; s/ - \*$//" | sort > "$sexec"
+    if ! diff -q "$gexec" "$sexec" >/dev/null; then
         echo "MISMATCH r$rev ($sha): executable props differ"
-        diff /tmp/v.gexec /tmp/v.sexec | head -20
+        diff "$gexec" "$sexec" | head -20
         fail=1
     fi
 
-    # --- contents ---
+    # 3. symlinks: svn:special must be set exactly on the 120000 paths
+    git ls-tree -r "$sha" | awk -F'\t' '$1 ~ /^120000 /{print $2}' | sort > "$gspec"
+    cp "$gspec" "$symlinks"
+    svn propget -R svn:special "$SVN_BASE/trunk@$rev" 2>/dev/null | sed "s#^$SVN_BASE/trunk/##; s/ - \*$//" | sort > "$sspec"
+    if ! diff -q "$gspec" "$sspec" >/dev/null; then
+        echo "MISMATCH r$rev ($sha): svn:special (symlink) props differ"
+        diff "$gspec" "$sspec" | head -20
+        fail=1
+    fi
+
+    # 4. contents
     if [ "$SCOPE" = "head" ]; then
-        files=$(cat /tmp/v.gtree)
+        files=$(cat "$gtree")
     else
-        # sample up to 25 files per revision
-        files=$(awk 'BEGIN{srand()} {a[NR]=$0} END{for(i=0;i<25 && i<NR;i++){k=int(rand()*NR)+1; if(!s[k]++) print a[k]}}' /tmp/v.gtree)
+        # sample up to 25 files per revision (same shuffle trick)
+        files=$(awk '{a[NR]=$0}
+                     END{for(i=NR;i>1;i--){j=int(rand()*i)+1; t=a[i]; a[i]=a[j]; a[j]=t}
+                         for(i=1;i<=25 && i<=NR;i++) print a[i]}' "$gtree")
     fi
     while read -r f; do
         [ -n "$f" ] || continue
-        svn cat "$SVN_BASE/trunk/$f@$rev" > /tmp/v.scat 2>/dev/null
-        git -C "$GIT_REPO" show "$sha:$f" > /tmp/v.gcat 2>/dev/null
-        if ! cmp -s /tmp/v.scat /tmp/v.gcat; then
+        svn cat "$SVN_BASE/trunk/$f@$rev" > "$scat" 2>/dev/null
+        git -C "$GIT_REPO" show "$sha:$f" > "$gcat" 2>/dev/null
+        if grep -qxF "$f" "$symlinks"; then
+            # svn stores "link <target>"; git stores the bare target
+            { printf 'link '; cat "$gcat"; } > "$gcat.2" && mv "$gcat.2" "$gcat"
+        fi
+        if ! cmp -s "$scat" "$gcat"; then
             echo "MISMATCH r$rev ($sha): content of $f differs"
             fail=1
         fi

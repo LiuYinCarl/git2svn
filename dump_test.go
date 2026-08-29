@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 )
 
 // ---- pure helpers ----
@@ -236,7 +238,9 @@ func TestGenerateDumpEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantFiles := map[string]string{} // path -> content
+	wantFiles := map[string]string{} // path -> expected svn cat content
+	wantExec := map[string]bool{}
+	wantSpecial := map[string]bool{}
 	iter := cur.Files()
 	for {
 		f, err := iter.Next()
@@ -259,7 +263,14 @@ func TestGenerateDumpEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantFiles[f.Name] = string(b)
+		if f.Mode == filemode.Symlink {
+			// svn stores symlinks as special files with content "link <target>"
+			wantFiles[f.Name] = "link " + string(b)
+			wantSpecial[f.Name] = true
+		} else {
+			wantFiles[f.Name] = string(b)
+		}
+		wantExec[f.Name] = f.Mode == filemode.Executable
 	}
 
 	svn := func(args ...string) string {
@@ -291,20 +302,18 @@ func TestGenerateDumpEndToEnd(t *testing.T) {
 		}
 	}
 
-	// executable props must match git's 100755 modes
-	wantExec := map[string]bool{}
+	// svn props must match git modes: svn:executable vs 100755,
+	// svn:special vs symlinks (120000)
 	for p := range wantFiles {
-		if _, err := os.Stat(filepath.Join(dir, p)); err == nil {
-			st, _ := os.Stat(filepath.Join(dir, p))
-			wantExec[p] = st.Mode()&0111 != 0
-		}
-	}
-	// (svn:executable check via propget)
-	for p := range wantExec {
 		out, err := exec.Command("svn", "propget", "svn:executable", url+"/trunk/"+p).Output()
 		got := err == nil && strings.Contains(string(out), "*")
 		if got != wantExec[p] {
 			t.Errorf("exec prop of %s: svn=%v git=%v", p, got, wantExec[p])
+		}
+		out, err = exec.Command("svn", "propget", "svn:special", url+"/trunk/"+p).Output()
+		got = err == nil && strings.Contains(string(out), "*")
+		if got != wantSpecial[p] {
+			t.Errorf("special prop of %s: svn=%v git=%v", p, got, wantSpecial[p])
 		}
 	}
 
@@ -316,5 +325,18 @@ func TestGenerateDumpEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(string(out), headDate) {
 		t.Errorf("svn HEAD date %q not found in log:\n%s", headDate, out)
+	}
+
+	// a real checkout must materialize the symlink (not a regular-file copy)
+	wc := filepath.Join(t.TempDir(), "wc")
+	if out, err := exec.Command("svn", "co", "-q", url+"/trunk", wc).CombinedOutput(); err != nil {
+		t.Fatalf("svn co: %v\n%s", err, out)
+	}
+	linkTarget, err := os.Readlink(filepath.Join(wc, "feat-link"))
+	if err != nil {
+		t.Fatalf("feat-link is not a symlink after checkout: %v", err)
+	}
+	if linkTarget != "feat.txt" {
+		t.Errorf("feat-link -> %q, want feat.txt", linkTarget)
 	}
 }

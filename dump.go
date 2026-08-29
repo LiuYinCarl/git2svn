@@ -99,7 +99,7 @@ func dumpMode(gitRepo, svnRepoDir, branch, mapFile string) {
 // as the map file.  It returns the number of revisions written.
 func generateDump(gitRepo string, chain []*commitInfo, w *dumpWriter, mapW io.Writer) (int, error) {
 	// revision 1: standard layout
-	if err := w.revision(1, "kenshin", nowISO(), "create standard svn layout",
+	if err := w.revision(1, "git2svn", nowISO(), "create standard svn layout",
 		func() error {
 			for _, d := range []string{"trunk", "branches", "tags"} {
 				if err := w.nodeDirAdd(d); err != nil {
@@ -312,18 +312,26 @@ func emitRevisionNodes(w *dumpWriter, changes []change, toDelete, toAdd map[stri
 	}
 	sort.Slice(ups, func(i, j int) bool { return ups[i].path < ups[j].path })
 	for _, c := range ups {
+		text := c.content
 		execProp := c.newMode == "100755"
 		hadExec := c.st == "M" && c.oldMode == "100755"
-		// emit a property block only when the executable bit changed:
-		// adding svn:executable, or an empty block to remove it
+		// emit a property block only when a property actually changes:
+		// adding svn:executable / svn:special, or an empty block to remove it
 		var props []kv
 		switch {
+		case c.newMode == "120000":
+			// git symlink -> svn special file: the stored content is
+			// "link <target>" (verified: checkout recreates a real symlink)
+			text = append([]byte("link "), text...)
+			if c.st == "A" {
+				props = []kv{{"svn:special", "*"}}
+			}
 		case execProp && !hadExec:
 			props = []kv{{"svn:executable", "*"}}
 		case !execProp && hadExec:
 			props = []kv{}
 		}
-		if err := w.nodeFile("trunk/"+c.path, c.st == "A", props, c.content); err != nil {
+		if err := w.nodeFile("trunk/"+c.path, c.st == "A", props, text); err != nil {
 			return err
 		}
 	}

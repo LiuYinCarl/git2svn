@@ -17,9 +17,9 @@ import (
 // ---- fixture ----
 
 // buildFixture creates a git repo covering the interesting change kinds:
-// adds, modifies, deletes, a rename, a mode change, a binary file, an empty
-// commit and a merge.  It returns the repo dir and the first-parent shas
-// (oldest first).
+// adds, modifies, deletes, a rename, a mode change, a binary file, symlink
+// adds/retargets/type-changes, an empty commit and a merge.  It returns the
+// repo dir and the first-parent shas (oldest first).
 func buildFixture(t *testing.T) (string, []string) {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -54,34 +54,46 @@ func buildFixture(t *testing.T) (string, []string) {
 	git("config", "user.email", "t@t")
 	git("config", "user.name", "T")
 
-	// c1 (root): text, executable, nested file, binary
+	// c1 (root): text, executable, nested file, binary, symlink
 	write("a.txt", "a1\n")
 	write("run.sh", "#!/bin/sh\necho hi\n")
 	os.Chmod(filepath.Join(dir, "run.sh"), 0755)
 	write("dir/c.txt", "c1\n")
 	write("bin.dat", "\x00\x01\x02bin\xff")
+	if err := os.Symlink("a.txt", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
 	commit("c1")
 
-	// c2: modify + add + chmod +x
+	// c2: modify + add + chmod +x + symlink retarget
 	write("a.txt", "a2\n")
 	write("d.txt", "d1\n")
 	os.Chmod(filepath.Join(dir, "dir/c.txt"), 0755)
+	os.Remove(filepath.Join(dir, "link"))
+	if err := os.Symlink("run.sh", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
 	commit("c2")
 
-	// c3: delete + rename (dir/c.txt -> dir/c2.txt, content changed)
+	// c3: delete + rename (dir/c.txt -> dir/c2.txt, content changed) + symlink -> file
 	os.Remove(filepath.Join(dir, "run.sh"))
 	if err := os.Rename(filepath.Join(dir, "dir/c.txt"), filepath.Join(dir, "dir/c2.txt")); err != nil {
 		t.Fatal(err)
 	}
 	write("dir/c2.txt", "c2\n")
+	os.Remove(filepath.Join(dir, "link"))
+	write("link", "now-regular\n")
 	commit("c3")
 
 	// c4: empty commit
 	git("commit", "--allow-empty", "-q", "-m", "c4 empty")
 
-	// c5: merge a feature branch that adds one file
+	// c5: merge a feature branch that adds one file and one symlink
 	git("checkout", "-q", "-b", "feat")
 	write("feat.txt", "f1\n")
+	if err := os.Symlink("feat.txt", filepath.Join(dir, "feat-link")); err != nil {
+		t.Fatal(err)
+	}
 	commit("c5 feat")
 	git("checkout", "-q", "main")
 	git("merge", "-q", "--no-ff", "feat", "-m", "c6 merge")
@@ -140,8 +152,8 @@ func TestChangesFor(t *testing.T) {
 
 	// c1: everything added
 	c1 := got(0)
-	if len(c1) != 4 {
-		t.Fatalf("c1: want 4 changes, got %d (%v)", len(c1), keys(c1))
+	if len(c1) != 5 {
+		t.Fatalf("c1: want 5 changes, got %d (%v)", len(c1), keys(c1))
 	}
 	if c := byPath(c1, "run.sh"); c.st != "A" || c.newMode != "100755" {
 		t.Errorf("run.sh: %+v", c)
@@ -149,8 +161,11 @@ func TestChangesFor(t *testing.T) {
 	if c := byPath(c1, "bin.dat"); !c.binary {
 		t.Errorf("bin.dat should be binary: %+v", c)
 	}
+	if c := byPath(c1, "link"); c.st != "A" || c.newMode != "120000" || string(c.content) != "a.txt" {
+		t.Errorf("link: %+v", c)
+	}
 
-	// c2: modify + add + chmod
+	// c2: modify + add + chmod + symlink retarget
 	c2 := got(1)
 	if c := byPath(c2, "a.txt"); c.st != "M" || string(c.content) != "a2\n" {
 		t.Errorf("a.txt: %+v", c)
@@ -161,8 +176,11 @@ func TestChangesFor(t *testing.T) {
 	if c := byPath(c2, "dir/c.txt"); c.st != "M" || c.oldMode != "100644" || c.newMode != "100755" {
 		t.Errorf("dir/c.txt mode change: %+v", c)
 	}
+	if c := byPath(c2, "link"); c.st != "M" || c.oldMode != "120000" || c.newMode != "120000" || string(c.content) != "run.sh" {
+		t.Errorf("link retarget: %+v", c)
+	}
 
-	// c3: delete + rename (rename becomes D+A)
+	// c3: delete + rename (rename becomes D+A) + symlink->file replace
 	c3 := got(2)
 	if c := byPath(c3, "run.sh"); c.st != "D" {
 		t.Errorf("run.sh: %+v", c)
@@ -173,15 +191,52 @@ func TestChangesFor(t *testing.T) {
 	if c := byPath(c3, "dir/c2.txt"); c.st != "A" || string(c.content) != "c2\n" {
 		t.Errorf("dir/c2.txt: %+v", c)
 	}
+	// the symlink->file type change must appear as exactly one D + one A at
+	// the same path (the map helper would collapse them, so scan the slice)
+	{
+		cur, err := chain[2].commit.Tree()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _, err := changesFor(repo, chain[2], cur)
+		if err != nil {
+			t.Fatal(err)
+		}
+		del, add := 0, 0
+		for _, c := range raw {
+			if c.path != "link" {
+				continue
+			}
+			switch c.st {
+			case "D":
+				del++
+				if c.oldMode != "120000" {
+					t.Errorf("link D: %+v", c)
+				}
+			case "A":
+				add++
+				if c.newMode != "100644" || string(c.content) != "now-regular\n" {
+					t.Errorf("link A: %+v", c)
+				}
+			}
+		}
+		if del != 1 || add != 1 {
+			t.Errorf("symlink->file: want 1 D + 1 A for link, got %d + %d (%v)", del, add, raw)
+		}
+	}
 
 	// c4: empty commit -> no changes
 	if c := got(3); len(c) != 0 {
 		t.Errorf("c4 should be empty: %v", keys(c))
 	}
 
-	// c5: merge brings feat.txt
-	if c := byPath(got(4), "feat.txt"); c.st != "A" {
+	// c5: merge brings feat.txt and the feat-link symlink
+	c5 := got(4)
+	if c := byPath(c5, "feat.txt"); c.st != "A" {
 		t.Errorf("feat.txt: %+v", c)
+	}
+	if c := byPath(c5, "feat-link"); c.st != "A" || c.newMode != "120000" {
+		t.Errorf("feat-link: %+v", c)
 	}
 }
 

@@ -8,8 +8,9 @@
 // flow the conversion was originally designed around.
 //
 // SVN quirks handled here:
-//   - `svn patch` cannot express executable-bit changes, binary files or
-//     dir<->file replacements -> handled with direct svn ops (manual sync)
+//   - `svn patch` cannot express executable-bit changes, binary files,
+//     symlinks or dir<->file replacements -> handled with direct svn ops
+//     (manual sync)
 //   - committing a replaced node needs `svn update` first or the commit
 //     fails with E160028 "out of date" (wc-ng bookkeeping) -> auto-retry
 //   - the author is passed as --username=<name> so names with spaces survive
@@ -89,6 +90,7 @@ func wcMode(gitRepo, svnRepoDir, branch, mapFile, wcDir string) {
 	defer mapFH.Close()
 
 	// ---- convert ----
+	converted := 0
 	for i, info := range chain {
 		if skipping {
 			if info.sha == resume {
@@ -113,10 +115,10 @@ func wcMode(gitRepo, svnRepoDir, branch, mapFile, wcDir string) {
 			continue
 		}
 
-		// dir<->file and binary changes cannot go through `svn patch`
+		// dir<->file, binary and symlink changes cannot go through `svn patch`
 		manual := hasDirFileConflict(changes)
 		for j := range changes {
-			if changes[j].binary {
+			if changes[j].binary || changes[j].oldMode == "120000" || changes[j].newMode == "120000" {
 				manual = true
 			}
 		}
@@ -141,9 +143,15 @@ func wcMode(gitRepo, svnRepoDir, branch, mapFile, wcDir string) {
 			continue
 		}
 		fmt.Fprintf(mapFH, "%s\t%s\n", rev, info.sha)
+		converted++
 		fmt.Printf("  -> r%s\n", rev)
 	}
-	fmt.Printf("== done: %d revisions converted\n", len(chain))
+	// a resume sha that matches nothing on this branch must not pass silently
+	if skipping {
+		fail("resume sha %s not found on branch %s: wrong map file or branch?",
+			resume[:min(12, len(resume))], branch)
+	}
+	fmt.Printf("== done: %d revisions converted\n", converted)
 }
 
 // run executes a command and returns its combined output.
@@ -264,7 +272,16 @@ func syncManually(repo *git.Repository, info *commitInfo, wcDir string, changes 
 		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 			return "", err
 		}
-		if err := os.WriteFile(dst, c.content, mode); err != nil {
+		if c.newMode == "120000" {
+			// create a real symlink: svn add/status sets svn:special itself,
+			// and the stored content becomes "link <target>"
+			if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+				return "", err
+			}
+			if err := os.Symlink(string(c.content), dst); err != nil {
+				return "", err
+			}
+		} else if err := os.WriteFile(dst, c.content, mode); err != nil {
 			return "", err
 		}
 		if c.st == "A" {

@@ -12,7 +12,6 @@ import (
 	"io"
 	"path/filepath"
 	"sort"
-	"strings"
 
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
@@ -76,8 +75,9 @@ func openChain(gitRepo, branch string) (*git.Repository, []*commitInfo, error) {
 // directories present in the previous tree — the repo state — which the
 // working-copy mode needs to compute commit targets.
 //
-// Two go-git quirks are handled here:
-//   - renames come back as Modify with differing From/To paths; SVN gets D+A
+// Three git quirks are handled here:
+//   - renames come back as Modify with differing paths; SVN gets D+A
+//   - file<->symlink type changes cannot flip a node's type in place; D+A
 //   - git submodules (gitlink entries) cannot be represented in SVN; skipped
 func changesFor(repo *git.Repository, info *commitInfo, curTree *object.Tree) ([]change, map[string]bool, error) {
 	read := func(h plumbing.Hash) ([]byte, error) {
@@ -206,6 +206,21 @@ func changesFor(repo *git.Repository, info *commitInfo, curTree *object.Tree) ([
 			if empty(c.From.TreeEntry.Mode) || empty(c.To.TreeEntry.Mode) {
 				continue
 			}
+			fromMode := modeString(c.From.TreeEntry.Mode)
+			toMode := modeString(c.To.TreeEntry.Mode)
+			if (fromMode == "120000") != (toMode == "120000") {
+				// file<->symlink type change: SVN cannot flip a node's type
+				// in place, so emit a replace (delete + add of the same path)
+				content, err := read(c.To.TreeEntry.Hash)
+				if err != nil {
+					return nil, nil, err
+				}
+				out = append(out,
+					change{path: path, st: "D", oldMode: fromMode, newMode: "000000"},
+					change{path: path, st: "A", oldMode: "000000", newMode: toMode, binary: isBinary(content), content: content},
+				)
+				continue
+			}
 			ch.st = "M"
 			content, err := read(c.To.TreeEntry.Hash)
 			if err != nil {
@@ -250,17 +265,23 @@ func isBinary(b []byte) bool {
 // or a file into a directory (A path that has D paths below it, or vice versa).
 // SVN cannot express such a replacement through `svn patch`, so these commits
 // go through the manual sync path in working-copy mode.
+//
+// Equivalent to the naive "for every A/D path, scan every path below it" scan,
+// but walks each path's own ancestors instead: O(n * depth), not O(n^2).
 func hasDirFileConflict(changes []change) bool {
-	paths := map[string]bool{}
-	for _, c := range changes {
-		paths[c.path] = true
-	}
+	adPaths := map[string]bool{}
 	for _, c := range changes {
 		if c.st == "A" || c.st == "D" {
-			for p := range paths {
-				if p != c.path && strings.HasPrefix(p, c.path+"/") {
-					return true
-				}
+			adPaths[c.path] = true
+		}
+	}
+	if len(adPaths) == 0 {
+		return false
+	}
+	for _, c := range changes {
+		for d := filepath.Dir(c.path); d != "." && d != "/"; d = filepath.Dir(d) {
+			if adPaths[d] {
+				return true
 			}
 		}
 	}
